@@ -4,7 +4,7 @@
   "private": true,
   "description": "Generate a Dash docset from the DuckDB documentation",
   "scripts": {
-    "clone": "git clone --depth 1 https://github.com/duckdb/duckdb-web.git",
+    "clone": "sh clone-docs.sh",
     "generate": "node generate.js",
     "clean": "rm -rf DuckDB.docset",
     "install-docset": "cp -r DuckDB.docset ~/Library/Application\\ Support/Dash/DocSets/"

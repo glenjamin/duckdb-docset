@@ -8,11 +8,15 @@ const markdownIt = require("markdown-it");
 const markdownItAnchor = require("markdown-it-anchor");
 const Database = require("better-sqlite3");
 const hljs = require("highlight.js");
+const { release: RELEASE, docsVersion: DOCS_VERSION } = require("./docs-source.json");
 
 // Paths
 const WEB_ROOT = path.join(__dirname, "duckdb-web");
-const DOCS_ROOT = path.join(WEB_ROOT, "docs", "stable");
-const MENU_FILE = path.join(WEB_ROOT, "_data", "menu_docs_stable.json");
+const DOCS_PATH = `/docs/${DOCS_VERSION}/`;
+const SITE = "https://duckdb.org";
+const DOCS_ROOT = path.join(WEB_ROOT, DOCS_PATH.slice(1));
+const MENU_FILE = path.join(WEB_ROOT, "_data", `menu_docs_${DOCS_VERSION.replace(".", "")}.json`);
+const RAILROAD_ROOT = path.join(WEB_ROOT, "js", DOCS_VERSION);
 const DOCSET = path.join(__dirname, "DuckDB.docset");
 const CONTENTS = path.join(DOCSET, "Contents");
 const RESOURCES = path.join(CONTENTS, "Resources");
@@ -171,44 +175,59 @@ md.renderer.rules.heading_open = function (tokens, idx, options, env, self) {
   return defaultHeadingOpen(tokens, idx, options, env, self);
 };
 
-// ---------- 1. Parse menu structure ----------
+// ---------- 1. Load versioned documentation ----------
 
-function parseMenu() {
-  const data = JSON.parse(fs.readFileSync(MENU_FILE, "utf8"));
-  const pages = [];
+function normalizeDocPath(urlPath) {
+  return urlPath.replace(/\.(?:html|md)$/, "").replace(/\/$/, "");
+}
 
-  function walk(items, slugParts, section) {
-    if (!items) return;
-    for (const item of items) {
-      const currentSlug = item.slug != null ? item.slug.replace(/\/$/, "") : null;
-      const nextParts = currentSlug ? [...slugParts, currentSlug] : slugParts;
-      const sectionName = section || item.page;
+function loadPages() {
+  const { docsmenu } = JSON.parse(fs.readFileSync(MENU_FILE, "utf8"));
+  const lookup = new Map();
+  const all = new Set();
+  for (const source of fs.globSync("**/*.{md,html}", { cwd: DOCS_ROOT })) {
+    const { data, content } = matter(fs.readFileSync(path.join(DOCS_ROOT, source), "utf8"));
+    if (data.layout !== "docu") continue;
+    const sourceURL = DOCS_PATH + source;
+    const htmlPath = source === "index.md" ? "overview.html" : source.replace(/\.md$/, ".html");
+    const page = { data, content, htmlPath, url: data.permalink || sourceURL.replace(/\.md$/, ".html"), name: data.title };
+    all.add(page);
+    const key = normalizeDocPath(sourceURL);
+    lookup.set(key, page);
+    if (key.endsWith("/index")) lookup.set(path.dirname(key), page);
+    if (data.permalink) lookup.set(normalizeDocPath(data.permalink), page);
+  }
 
-      if (item.url) {
-        const dirPath = nextParts.join("/");
-        const mdPath = dirPath
-          ? path.join(DOCS_ROOT, dirPath, item.url + ".md")
-          : path.join(DOCS_ROOT, item.url + ".md");
-        const htmlPath = dirPath
-          ? path.join(dirPath, item.url + ".html")
-          : item.url + ".html";
-        pages.push({
-          name: item.page,
-          mdPath,
-          htmlPath,
-          section: sectionName,
-        });
-      }
-
-      // Recurse into sub-levels
-      if (item.mainfolderitems) walk(item.mainfolderitems, nextParts, sectionName);
-      if (item.subfolderitems) walk(item.subfolderitems, nextParts, sectionName);
-      if (item.subsubfolderitems) walk(item.subsubfolderitems, nextParts, sectionName);
+  // Redirects are aliases, never replacements for canonical paths.
+  for (const page of all) {
+    for (const alias of page.data.redirect_from || []) {
+      const key = normalizeDocPath(alias);
+      if (!lookup.has(key)) lookup.set(key, page);
     }
   }
 
-  walk(data.docsmenu, [], null);
-  return pages;
+  const pages = [];
+  function walk(items, section) {
+    for (const item of items) {
+      const group = section || item.page;
+      for (const target of [item.url, item.path, item.overview]) {
+        if (!target) continue;
+        const page = lookup.get(normalizeDocPath(target));
+        if (!page) throw new Error(`Documentation menu target not found: ${target}`);
+        if (all.delete(page)) {
+          if (target !== item.overview) page.name = item.page;
+          page.section = group;
+          pages.push(page);
+        }
+      }
+      for (const key of ["mainfolderitems", "subfolderitems", "subsubfolderitems"]) {
+        if (item[key]) walk(item[key], group);
+      }
+    }
+  }
+  walk(docsmenu);
+  pages.push(...all);
+  return { pages, lookup };
 }
 
 // ---------- 2. Create docset skeleton ----------
@@ -224,11 +243,12 @@ function createSkeleton() {
 <dict>
   <key>CFBundleIdentifier</key>   <string>duckdb</string>
   <key>CFBundleName</key>         <string>DuckDB</string>
+  <key>CFBundleVersion</key>      <string>${RELEASE}</string>
   <key>DocSetPlatformFamily</key> <string>duckdb</string>
   <key>isDashDocset</key>         <true/>
   <key>dashIndexFilePath</key>    <string>index.html</string>
   <key>DashDocSetFamily</key>     <string>dashtoc</string>
-  <key>DashDocSetFallbackURL</key><string>https://duckdb.org/docs/stable/</string>
+  <key>DashDocSetFallbackURL</key><string>${SITE}${DOCS_PATH}</string>
   <key>isJavaScriptEnabled</key>  <true/>
 </dict>
 </plist>`;
@@ -244,14 +264,14 @@ function createSkeleton() {
   fs.copyFileSync(path.join(__dirname, "style.css"), path.join(DOCUMENTS, "style.css"));
 
   // Railroad assets
-  const rrJsSrc = path.join(WEB_ROOT, "js", "stable", "railroad.js");
+  const rrJsSrc = path.join(RAILROAD_ROOT, "railroad.js");
   const rrCssSrc = path.join(WEB_ROOT, "css", "railroad.css");
   if (fs.existsSync(rrJsSrc)) fs.copyFileSync(rrJsSrc, path.join(DOCUMENTS, "railroad.js"));
   if (fs.existsSync(rrCssSrc)) fs.copyFileSync(rrCssSrc, path.join(DOCUMENTS, "railroad.css"));
 
   // Copy statement/expression/query_syntax JS files
   for (const subdir of ["statements", "expressions", "query_syntax"]) {
-    const srcDir = path.join(WEB_ROOT, "js", "stable", subdir);
+    const srcDir = path.join(RAILROAD_ROOT, subdir);
     if (!fs.existsSync(srcDir)) continue;
     const destDir = path.join(DOCUMENTS, subdir);
     fs.mkdirSync(destDir, { recursive: true });
@@ -282,17 +302,32 @@ function dashType(htmlPath) {
   return "Guide";
 }
 
-// Build a lookup from docs/stable relative .md path → html path in docset
-function buildLinkMap(pages) {
-  const map = new Map();
-  for (const p of pages) {
-    // Key: relative path from docs/stable, e.g. "sql/statements/select.md"
-    const rel = path.relative(DOCS_ROOT, p.mdPath);
-    map.set(rel, p.htmlPath);
-    // Also map with docs/stable/ prefix for {% link %} tags
-    map.set("docs/stable/" + rel, p.htmlPath);
-  }
-  return map;
+function rewriteLinks(html, page, lookup) {
+  return html.replace(/<[a-z][^<>]*>/gi, (tag) =>
+    tag.replace(/(\s(?:href|src)=)(["'])(.*?)\2/gi, (attr, key, _quote, value) => {
+      if (!value || /^(?:#|\?|\/\/|[a-z][a-z\d+.-]*:)/i.test(value)) return attr;
+      const url = new URL(value.replace(/&amp;/g, "&"), SITE + page.url);
+      if (url.origin !== SITE) return attr;
+
+      const target = lookup.get(normalizeDocPath(url.pathname));
+      let localPath = target?.htmlPath;
+      if (!localPath && /^\/(?:images|data)\//.test(url.pathname)) {
+        const source = path.join(WEB_ROOT, decodeURIComponent(url.pathname));
+        if (fs.statSync(source, { throwIfNoEntry: false })?.isFile()) {
+          localPath = "assets" + url.pathname;
+          const dest = path.join(DOCUMENTS, localPath);
+          if (!fs.existsSync(dest)) {
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(source, dest);
+          }
+        }
+      }
+      const href = localPath
+        ? path.relative(path.dirname(page.htmlPath), localPath) + url.search + url.hash
+        : url.href;
+      return `${key}"${escapeHtml(href)}"`;
+    })
+  );
 }
 
 function processBlockquotes(html) {
@@ -324,32 +359,97 @@ function processBlockquotes(html) {
   });
 }
 
-function convertPage(page, linkMap) {
-  if (!fs.existsSync(page.mdPath)) return null;
+function readUpstreamYaml(file) {
+  return matter.engines.yaml.parse(fs.readFileSync(path.join(WEB_ROOT, file), "utf8"));
+}
 
-  let raw = fs.readFileSync(page.mdPath, "utf8");
-  const { data: fm, content: mdContent } = matter(raw);
+function loadTemplateData() {
+  const config = readUpstreamYaml("_config.yml");
+  if (config.latest_duckdb_version !== RELEASE) {
+    throw new Error(`Expected DuckDB ${RELEASE} documentation; run npm run clone`);
+  }
+  const releases = readUpstreamYaml("_data/releases.yml");
+  const versionKeys = {
+    core: ["version"],
+    csharp: ["csharp_version"],
+    go: ["go_version", "go_tag"],
+    java: ["java_short_version", "java_version"],
+    nodejs: ["node_neo_version"],
+    odbc: ["odbc_short_version", "odbc_version"],
+    r: ["r_version"],
+    rust: ["rust_version", "rust_crate_version"],
+    wasm: ["wasm_version", "wasm_tag"],
+  };
+  const clientVersions = new Map();
+  for (const [client, [versionKey, packageKey = versionKey]] of Object.entries(versionKeys)) {
+    for (const release of releases) {
+      const prefix = release.config_prefix + "_duckdb_";
+      const version = config[prefix + versionKey];
+      if (!version) continue;
+      clientVersions.set(client, {
+        latest_version: version,
+        latest_package: config[prefix + packageKey] || "",
+        latest_release: release.version,
+      });
+      break;
+    }
+  }
+  return { config, clientVersions };
+}
 
-  const title = fm.title || page.name;
-  const railroad = fm.railroad || null;
-
-  // Replace {% link docs/stable/path/to/file.md %} with relative HTML paths
-  let processed = mdContent.replace(
-    /\{%\s*link\s+(.*?)\s*%\}/g,
-    (match, linkPath) => {
-      const htmlTarget = linkMap.get(linkPath);
-      if (htmlTarget) {
-        const from = path.dirname(page.htmlPath);
-        return path.relative(from, htmlTarget) || htmlTarget;
+function renderTemplate(content, { config, clientVersions }) {
+  const vars = {};
+  return content.replace(
+    /\{%\s*raw\s*%\}([\s\S]*?)\{%\s*endraw\s*%\}|\{%\s*(.*?)\s*%\}|\{\{\s*([\w.]+)\s*\}\}/g,
+    (match, raw, tag, variable) => {
+      if (raw !== undefined) return raw;
+      if (variable) {
+        return (variable.startsWith("site.") ? config[variable.slice(5)] : vars[variable]) ?? match;
       }
-      // If not found, strip to just filename
-      return linkPath.replace(/\.md$/, ".html");
+      const [command, arg] = tag.split(/\s+/, 2);
+      if (command === "link") {
+        return "/" + arg.replace(/^_(library|everywhere)\//, "$1/").replace(/\.md$/, ".html");
+      }
+      if (command === "post_url") return "/" + arg.replace(/^(\d{4})-(\d{2})-(\d{2})-/, "$1/$2/$3/") + ".html";
+      if (tag.startsWith("include install/latest_client.html ")) {
+        const client = tag.match(/client="([^"]+)"/)[1];
+        Object.assign(vars, clientVersions.get(client));
+      } else if (tag.startsWith("assign jdbc_version ")) {
+        vars.jdbc_version = vars.latest_package;
+      } else if (tag.startsWith("include tooltip.html ")) {
+        return tag.match(/label="([^"]+)"/)[1];
+      } else if (tag.startsWith("include iframe.html ")) {
+        const url = tag.match(/src="([^"]+)"/)[1];
+        return `[Open DuckDB in your browser](${url})`;
+      }
+      return "";
     }
   );
+}
 
-  // Remove other Jekyll/Liquid tags that won't render
-  processed = processed.replace(/\{%.*?%\}/g, "");
+function convertPage(page, lookup, templateData, guides) {
+  const { title, railroad } = page.data;
+  let content = page.content;
+  if (page.htmlPath === "installation.html") {
+    content = `Install DuckDB ${RELEASE} from the [release downloads](https://github.com/duckdb/duckdb/releases/tag/v${RELEASE}), or use the [official installation picker](${SITE}${DOCS_PATH}installation.html) for platform and client instructions.
 
+## Command Line
+
+\`\`\`bash
+pip install duckdb-cli==${RELEASE}
+\`\`\`
+
+## Python
+
+\`\`\`bash
+pip install duckdb==${RELEASE}
+\`\`\`
+`;
+  } else if (page.data.permalink === DOCS_PATH + "guides/") {
+    content = "Each how-to guide is a short, task-oriented walkthrough.\n\n" +
+      guides.map((guide) => `- [${guide.data.title}](${guide.url})`).join("\n");
+  }
+  const processed = renderTemplate(content, templateData);
   // Render markdown (plugins populate collectedHeadings / collectedFunctions)
   collectedHeadings = [];
   collectedFunctions = [];
@@ -359,17 +459,14 @@ function convertPage(page, linkMap) {
   const functions = [...new Set(collectedFunctions)];
 
   // Post-process blockquotes into callout boxes
-  html = processBlockquotes(html);
+  html = rewriteLinks(processBlockquotes(html), page, lookup);
 
   const prefix = relativePrefix(page.htmlPath);
 
-  // Build railroad script tags
-  let railroadTags = "";
-  if (railroad) {
-    railroadTags += `\n    <link rel="stylesheet" href="${prefix}railroad.css">`;
-    railroadTags += `\n    <script src="${prefix}railroad.js"></script>`;
-    railroadTags += `\n    <script src="${prefix}${railroad}"></script>`;
-  }
+  const railroadCss = railroad ? `\n    <link rel="stylesheet" href="${prefix}railroad.css">` : "";
+  const railroadScripts = railroad
+    ? `\n    <script src="${prefix}railroad.js"></script>\n    <script src="${prefix}${railroad}"></script>`
+    : "";
 
   const fullHtml = `<!DOCTYPE html>
 <html lang="en">
@@ -377,13 +474,13 @@ function convertPage(page, linkMap) {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(title)}</title>
-    <link rel="stylesheet" href="${prefix}style.css">${railroadTags}
+    <link rel="stylesheet" href="${prefix}style.css">${railroadCss}
 </head>
 <body>
     <div class="container">
         <h1>${escapeHtml(title)}</h1>
         ${html}
-    </div>${railroad ? '\n    <script>if (typeof Initialize === "function") Initialize();</script>' : ""}
+    </div>${railroadScripts}
 </body>
 </html>`;
 
@@ -392,7 +489,7 @@ function convertPage(page, linkMap) {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   fs.writeFileSync(destPath, fullHtml);
 
-  return { title, headings, functions, railroad };
+  return { title, headings, functions };
 }
 
 function escapeHtml(s) {
@@ -472,13 +569,13 @@ function generateIndex(pages) {
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>DuckDB Documentation</title>
+    <title>DuckDB ${RELEASE} Documentation</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
     <div class="container">
-        <h1>DuckDB Documentation</h1>
-        <p>Welcome to the DuckDB documentation. Use Dash search or browse sections below.</p>
+        <h1>DuckDB ${RELEASE} Documentation</h1>
+        <p>Use Dash search or browse the DuckDB ${DOCS_VERSION} documentation below.</p>
         ${tocHtml}
     </div>
 </body>
@@ -490,30 +587,18 @@ function generateIndex(pages) {
 // ---------- Main ----------
 
 function main() {
-  console.log("Parsing menu structure...");
-  const pages = parseMenu();
-  console.log(`Found ${pages.length} pages in menu`);
+  console.log(`Loading DuckDB ${RELEASE} documentation...`);
+  const templateData = loadTemplateData();
+  const { pages, lookup } = loadPages();
+  const guides = pages.filter((page) => page.data.how_to_topic)
+    .sort((a, b) => a.data.title.localeCompare(b.data.title));
 
   console.log("Creating docset skeleton...");
   createSkeleton();
 
-  console.log("Building link map...");
-  const linkMap = buildLinkMap(pages);
-
   console.log("Converting markdown to HTML...");
-  const pageResults = [];
-  let converted = 0;
-  let skipped = 0;
-  for (const page of pages) {
-    const result = convertPage(page, linkMap);
-    pageResults.push(result);
-    if (result) {
-      converted++;
-    } else {
-      skipped++;
-    }
-  }
-  console.log(`Converted ${converted} pages (${skipped} skipped — not found)`);
+  const pageResults = pages.map((page) => convertPage(page, lookup, templateData, guides));
+  console.log(`Converted ${pages.length} pages`);
 
   console.log("Generating index page...");
   generateIndex(pages);
